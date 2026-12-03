@@ -5,7 +5,15 @@ PROD Warren and PROD Milford), each with its own URL and its own read-only token
 static site on one web server. It runs from cron or a systemd timer, or by hand at any time. It is AAP
 only: no OpenShift or Kubernetes access is needed or used.
 
-![Overview tab](docs/img/overview.png)
+## Overview tab
+
+![Overview tab of the AAP 2.6 Multi-Instance Health Dashboard](docs/img/overview.png)
+
+The Overview tab, generated from the test mock (60 days of history). The tab bar has one tab per
+instance with its current status dot; below it are the summary cards, Production and Non-production
+instance panels, the scorecard, KPIs vs target, trend charts with one line per instance, and open
+issues across all instances. Each instance tab has the full check list and trends for that instance
+([example: PROD Warren](docs/img/instance.png)).
 
 ## Features
 
