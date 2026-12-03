@@ -1,0 +1,15 @@
+# /etc/cron.d/aap-health-dashboard - schedule for the AAP multi-instance health dashboard.
+# One script checks all four instances (Test, QA, PROD Warren, PROD Milford) in parallel and
+# rewrites the static site in /var/www/aap-health. Use this file OR the systemd timer, not both.
+# A run that overlaps a manual or earlier run exits 4 without changing anything (lock file).
+# Tokens live in /etc/aap-health/aap-health.env (0600) or /etc/aap-health/tokens/<name>.token.
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+CRON_TZ=America/Chicago
+
+# Nightly full run, all instances, 23:00 Central.
+0 23 * * * aaphealth /opt/aap-health/bin/aap-health-run -q
+
+# Optional: refresh the two production instances every hour during the day (the overview keeps
+# the last Test and QA results). Uncomment to enable.
+#15 6-22 * * * aaphealth /opt/aap-health/bin/aap-health-run -q --env prod-warren --env prod-milford

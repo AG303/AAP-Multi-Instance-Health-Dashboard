@@ -1,0 +1,87 @@
+{
+  "_comment": "Four independent AAP 2.6 instances checked by one script. Each has its own aap_url and its own read-only token (aap_token_env or aap_token_file). Tiers 'prod'/'production' are grouped under Production on the overview; everything else under Non-production. Per-instance 'thresholds' override the global ones. Set 'database' to 'external' or 'installer-managed' when the instance does not use the operator-deployed PostgreSQL.",
+  "dashboard_title": "AAP 2.6 Platform Health - All Instances",
+  "report_tz": "America/Chicago",
+  "redact": false,
+  "kpi_targets": {
+    "health_score": 90,
+    "job_success_pct": 95,
+    "green_days_pct": 90,
+    "capacity_used_pct": 80,
+    "license_days_left": 60,
+    "cert_min_days": 30,
+    "open_critical": 0
+  },
+  "thresholds": {
+    "job_success_warn_pct": 95,
+    "job_success_fail_pct": 85,
+    "pending_warn_min": 10,
+    "pending_fail_min": 30,
+    "event_lag_warn_s": 10,
+    "event_lag_fail_s": 60,
+    "cert_warn_days": 30,
+    "cert_fail_days": 7
+  },
+  "settings": {
+    "only_tiers": [],
+    "minutes_saved_per_job": 15,
+    "check_tls_cert": true,
+    "instance_time_budget_s": 600,
+    "stale_after_h": 26
+  },
+  "environments": [
+    {
+      "name": "test",
+      "label": "Test",
+      "tier": "test",
+      "site": "Warren",
+      "aap_url": "https://aap-test.example.com",
+      "aap_token_env": "AAP_TEST_TOKEN",
+      "verify_tls": true,
+      "ca_bundle": "/etc/pki/tls/certs/corp-ca-bundle.pem",
+      "database": "operator-managed",
+      "thresholds": {
+        "job_success_warn_pct": 85,
+        "job_success_fail_pct": 60,
+        "license_days_warn": 30
+      }
+    },
+    {
+      "name": "qa",
+      "label": "QA",
+      "tier": "qa",
+      "site": "Warren",
+      "aap_url": "https://aap-qa.example.com",
+      "aap_token_env": "AAP_QA_TOKEN",
+      "verify_tls": true,
+      "ca_bundle": "/etc/pki/tls/certs/corp-ca-bundle.pem",
+      "database": "operator-managed",
+      "thresholds": {
+        "job_success_warn_pct": 90,
+        "job_success_fail_pct": 75
+      }
+    },
+    {
+      "name": "prod-warren",
+      "label": "PROD Warren",
+      "tier": "prod",
+      "site": "Warren",
+      "aap_url": "https://aap-prod-warren.example.com",
+      "aap_token_env": "AAP_PROD_WARREN_TOKEN",
+      "verify_tls": true,
+      "ca_bundle": "/etc/pki/tls/certs/corp-ca-bundle.pem",
+      "database": "external"
+    },
+    {
+      "name": "prod-milford",
+      "label": "PROD Milford",
+      "tier": "prod",
+      "site": "Milford",
+      "aap_url": "https://aap-prod-milford.example.com",
+      "aap_token_env": "AAP_PROD_MILFORD_TOKEN",
+      "verify_tls": true,
+      "ca_bundle": "/etc/pki/tls/certs/corp-ca-bundle.pem",
+      "database": "external"
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+# /etc/systemd/system/aap-health-dashboard.service
+# One-shot run of the AAP multi-instance health dashboard (all instances).
+# Manual trigger:  sudo systemctl start aap-health-dashboard.service
+# Logs:            journalctl -u aap-health-dashboard.service  and  /var/log/aap-health/
+[Unit]
+Description=AAP 2.6 multi-instance health dashboard (read-only)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=aaphealth
+Group=aaphealth
+Environment=AAP_HEALTH_HOME=/opt/aap-health
+ExecStart=/opt/aap-health/bin/aap-health-run -q
+# Exit 1 = partial (some instance unreachable) still published the site; 4 = previous run still busy.
+SuccessExitStatus=1 4
+TimeoutStartSec=30min
+Nice=10
+# Hardening: the job only reads its config/tokens and writes the web root and its logs.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/www/aap-health /var/log/aap-health
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=

@@ -1,0 +1,14 @@
+# /etc/systemd/system/aap-health-dashboard.timer - alternative to the cron file.
+# Enable:  sudo systemctl enable --now aap-health-dashboard.timer
+# Next run: systemctl list-timers aap-health-dashboard.timer
+[Unit]
+Description=Nightly AAP multi-instance health dashboard run
+
+[Timer]
+# 23:00 Central (systemd 249+ accepts a time zone; on older systemd use the server's local time).
+OnCalendar=*-*-* 23:00:00 America/Chicago
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

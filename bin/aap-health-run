@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# aap-health-run - run the AAP multi-instance health dashboard once.
+# Used by cron, by the systemd service and for manual runs:
+#   sudo /opt/aap-health/bin/aap-health-run                      # all four instances
+#   sudo /opt/aap-health/bin/aap-health-run --env prod-warren    # refresh one instance only
+#   sudo /opt/aap-health/bin/aap-health-run --check-config       # validate URLs and token sources
+#   sudo systemctl start aap-health-dashboard.service            # same as the first line, via systemd
+# Run as root it re-executes itself as the service user (default aaphealth). Extra arguments are
+# passed to aap_health_dashboard.py. Exit code is the script's (0 ok, 1 partial, 2 config, 3 --fail-on,
+# 4 another run in progress).
+set -euo pipefail
+
+APP_DIR="${AAP_HEALTH_HOME:-/opt/aap-health}"
+CONF_DIR="${AAP_HEALTH_CONF_DIR:-/etc/aap-health}"
+ENV_FILE="${AAP_HEALTH_ENV_FILE:-$CONF_DIR/aap-health.env}"
+RUN_USER="${AAP_HEALTH_USER:-aaphealth}"
+
+if [ "$(id -u)" -eq 0 ] && [ "$RUN_USER" != "root" ]; then
+  exec runuser -u "$RUN_USER" -- "$0" "$@"
+fi
+
+# Tokens (AAP_TEST_TOKEN, AAP_QA_TOKEN, ...) and optional overrides; file must be 0600.
+if [ -r "$ENV_FILE" ]; then
+  perms="$(stat -c %a "$ENV_FILE")"
+  case "$perms" in
+    600|400) ;;
+    *) echo "WARNING: $ENV_FILE has mode $perms; run: chmod 600 $ENV_FILE" >&2 ;;
+  esac
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  set +a
+fi
+
+CONFIG="${AAP_HEALTH_CONFIG:-$CONF_DIR/environments.json}"
+OUT="${AAP_HEALTH_OUT:-/var/www/aap-health}"
+LOG_DIR="${AAP_HEALTH_LOG_DIR:-/var/log/aap-health}"
+PYTHON="${AAP_HEALTH_PYTHON:-/usr/bin/python3}"
+KEEP_LOG_DAYS="${AAP_HEALTH_KEEP_LOG_DAYS:-30}"
+EXTRA_ARGS="${AAP_HEALTH_ARGS:-}"   # e.g. "--redact"
+
+umask 022   # web server must be able to read the generated site
+mkdir -p "$LOG_DIR"
+LOG="$LOG_DIR/aap-health-$(date +%Y%m%d).log"
+
+# shellcheck disable=SC2086
+cmd=("$PYTHON" "$APP_DIR/aap_health_dashboard.py" -c "$CONFIG" -o "$OUT" $EXTRA_ARGS "$@")
+{
+  echo "=== $(date '+%Y-%m-%d %H:%M:%S %Z') start by ${SUDO_USER:-$(id -un)}: ${cmd[*]:1}"
+} >> "$LOG"
+
+# Show output on screen for interactive runs and --check-config; cron/systemd runs only log.
+show=0
+[ -t 1 ] && show=1
+for a in "$@"; do [ "$a" = "--check-config" ] && show=1; done
+
+set +e
+if [ "$show" -eq 1 ]; then
+  "${cmd[@]}" 2>&1 | tee -a "$LOG"
+  rc=${PIPESTATUS[0]}
+else
+  "${cmd[@]}" >> "$LOG" 2>&1
+  rc=$?
+fi
+set -e
+
+echo "=== $(date '+%Y-%m-%d %H:%M:%S %Z') exit $rc" >> "$LOG"
+find "$LOG_DIR" -name 'aap-health-*.log' -mtime +"$KEEP_LOG_DAYS" -delete 2>/dev/null || true
+exit "$rc"
