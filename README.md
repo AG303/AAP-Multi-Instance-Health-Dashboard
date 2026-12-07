@@ -13,11 +13,20 @@ be cloned or installed: no other repository, project or third-party Python packa
 
 ![Overview tab of the AAP 2.6 Multi-Instance Health Dashboard](docs/img/overview.png)
 
-The Overview tab, generated from the test mock (60 days of history). The tab bar has one tab per
-instance with its current status dot; below it are the summary cards, Production and Non-production
-instance panels, the scorecard, KPIs vs target, trend charts with one line per instance, and open
-issues across all instances. Each instance tab has the full check list and trends for that instance
-([example: PROD Warren](docs/img/instance.png)).
+The Overview tab, generated from the test mock (62 days of history, version 3.1.0). The tab bar has
+one tab per instance with its current status dot; below it are the summary cards, Production and
+Non-production instance panels, the scorecard, KPIs vs target, trend charts with one line per
+instance, and open issues across all instances.
+
+## Instance tab
+
+![QA instance tab with the check list, trends and diagnostics tables](docs/img/instance.png)
+
+The QA instance tab (degraded in the mock): status chips, KPI cards, component summary, every check
+with its hint and Red Hat guidance link, 62-day trends, and at the bottom the diagnostics tables
+gathered by `collectors/` - platform services, long-running jobs, failed jobs with execution node
+and explanation, failures by node, failed rulebook processes, hub tasks and the collectors that ran.
+Tables are collapsible; empty ones stay closed.
 
 ## Features
 

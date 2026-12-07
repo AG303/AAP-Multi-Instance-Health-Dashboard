@@ -1156,26 +1156,30 @@ class AapDashboard:
         """Diagnostics tables on each instance tab - all gathered by the collectors/ package."""
         D = s["details"]
         R = lambda k: D.get(k) or []  # noqa: E731
+
+        def T(v):  # API timestamps -> "YYYY-MM-DD HH:MM UTC"
+            dt = parse_dt(v) if v else None
+            return esc(dt.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC") if dt else (v or ""))
         return [
             ("Platform services", ["Service", "Status", "URL", "Detail"],
              [[esc(r["service"]), pill("ok" if r["status"] in ("good", "ok", "healthy", "online") else "fail"),
                esc(r["url"]), esc(r["detail"])] for r in R("platform_services")], ()),
             ("Instances", ["Hostname", "Type", "State", "Capacity", "Used", "Remaining %", "Jobs", "Last health check"],
              [[esc(r["hostname"]), esc(r["type"]), esc(r["state"]), num(r["capacity"]), num(r["used"]),
-               num(r["remaining_pct"]), num(r["jobs_running"]), esc(r["last_health_check"])]
+               num(r["remaining_pct"]), num(r["jobs_running"]), T(r["last_health_check"])]
               for r in R("instances")], (3, 4, 5, 6)),
             ("Instance groups", ["Name", "Container group", "Capacity", "Used", "Used %", "Running"],
              [[esc(r["name"]), esc(r["container_group"]), num(r["capacity"]), num(r["used"]), num(r["used_pct"], "%"),
                num(r["running"])] for r in R("instance_groups")], (2, 3, 4, 5)),
             ("Pending and waiting jobs", ["Job", "Name", "Type", "Status", "Created", "Waiting (min)", "Explanation"],
-             [[esc(str(r["id"])), esc(r["name"]), esc(r["type"]), esc(r["status"]), esc(r["created"]),
+             [[esc(str(r["id"])), esc(r["name"]), esc(r["type"]), esc(r["status"]), T(r["created"]),
                num(r["waiting_min"]), esc(r["explanation"])] for r in R("pending_jobs")], (5,)),
             ("Long-running jobs", ["Job", "Name", "Started", "Hours", "Execution node"],
-             [[esc(str(r["id"])), esc(r["name"]), esc(r["started"]), num(r["hours"]), esc(r["node"])]
+             [[esc(str(r["id"])), esc(r["name"]), T(r["started"]), num(r["hours"]), esc(r["node"])]
               for r in R("long_running_jobs")], (3,)),
             ("Failed jobs, 24h", ["Job", "Template", "Status", "Finished", "Launch type", "Execution node",
                                   "Explanation"],
-             [[esc(str(r["id"])), esc(r["name"]), esc(r["status"]), esc(r["finished"]), esc(r["launch_type"]),
+             [[esc(str(r["id"])), esc(r["name"]), esc(r["status"]), T(r["finished"]), esc(r["launch_type"]),
                esc(r["node"]), esc(r["explanation"])] for r in R("failed_jobs")], ()),
             ("Top failing job templates, 24h", ["Template", "Failures"],
              [[esc(n), num(c)] for n, c in R("top_failing_templates")], (1,)),
@@ -1191,12 +1195,12 @@ class AapDashboard:
              [[esc(r["name"]), esc(r["enabled"]), esc(r["status"]), num(r["restarts"]), esc(r["message"])]
               for r in R("eda_activations")], (3,)),
             ("Failed rulebook processes, 24h", ["Instance", "Activation", "Ended", "Message"],
-             [[esc(str(r["id"])), esc(r["activation"]), esc(r["ended"]), esc(r["message"])]
+             [[esc(str(r["id"])), esc(r["activation"]), T(r["ended"]), esc(r["message"])]
               for r in R("eda_failed_processes")], ()),
             ("Hub workers and content apps", ["Name", "Kind", "Last heartbeat"],
-             [[esc(r["name"]), esc(r["kind"]), esc(r["last_heartbeat"])] for r in R("hub_workers")], ()),
+             [[esc(r["name"]), esc(r["kind"]), T(r["last_heartbeat"])] for r in R("hub_workers")], ()),
             ("Hub tasks", ["Task", "State", "Time", "Worker", "Error"],
-             [[esc(r["name"]), esc(r["state"]), esc(r["time"]), esc(r["worker"]), esc(r["error"])]
+             [[esc(r["name"]), esc(r["state"]), T(r["time"]), esc(r["worker"]), esc(r["error"])]
               for r in R("hub_tasks")], ()),
             ("Collectors run", ["Collector", "Script", "Status", "Seconds"],
              [[esc(r["collector"]), esc("collectors/%s.py" % r["collector"]), esc(r["status"]), num(r["seconds"])]
