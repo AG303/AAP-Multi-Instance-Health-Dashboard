@@ -30,6 +30,16 @@ Checks per instance (each cites the Red Hat guidance it implements; see docs/CHE
   Automation hub    Pulp status (workers, content apps, DB, Redis, storage), failed and waiting
                     tasks, content counts
 
+Self-contained: every metric is gathered by the collectors package in this repository, which
+runs automatically on every dashboard run - nothing else needs to be installed or cloned:
+  collectors/common.py      GET-only HTTP client, token lookup, shared helpers
+  collectors/gateway.py     platform gateway (runs first; gates the others when unreachable)
+  collectors/controller.py  automation controller
+  collectors/eda.py         Event-Driven Ansible   (skipped when "eda_enabled": false)
+  collectors/hub.py         automation hub         (skipped when "hub_enabled": false)
+Each collector can also be run on its own and prints raw JSON (no website written):
+  python3 -m collectors -c environments.json -e qa [--only controller]
+
 Read-only by design: HTTP GET only (enforced in the Http class), bearer token only. Give each
 instance its own OAuth token with scope "read" for a user with the Platform Auditor role. The
 token for an instance is read from, in order: "aap_token_file" (a 0600 file), the environment
@@ -60,26 +70,32 @@ import json
 import math
 import os
 import re
-import socket
-import ssl
 import statistics
 import sys
-import tempfile
-import time
-from collections import Counter, defaultdict
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
-from urllib import error, parse, request
 
 try:
     import fcntl  # POSIX only; the lock is skipped on platforms without it
 except ImportError:  # pragma: no cover
     fcntl = None
 
+# The collectors package lives next to this file and is part of this repository. Import it by
+# path so the dashboard works from any working directory, under cron/systemd and with python -I.
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+try:
+    import collectors
+    from collectors.common import UTC, VERSION, iso, log, num, parse_dt, pct, resolve_token, short
+except ImportError as _exc:  # pragma: no cover - only when the install is incomplete
+    sys.stderr.write("aap_health_dashboard.py: the collectors/ package must sit next to this script (%s): %s\n"
+                     % (HERE, _exc))
+    sys.exit(2)
 
-VERSION = "3.0.0"
-UTC = timezone.utc
+
 SCRIPT = "aap_health_dashboard.py"
 
 # --------------------------------------------------------------------------- #
@@ -103,7 +119,6 @@ SOURCES = {
                      DOC + "html-single/performance_considerations_for_operator_environments/index"),
     "aap_lifecycle": ("Red Hat AAP life cycle",
                       "https://access.redhat.com/support/policy/updates/ansible-automation-platform"),
-    "toolkit": ("AAP 2.6 Troubleshooting Toolkit (this project)", ""),
 }
 
 # --------------------------------------------------------------------------- #
@@ -162,375 +177,9 @@ COMPONENTS = [
 COMPONENT_LABEL = dict(COMPONENTS)
 
 
-# --------------------------------------------------------------------------- #
-# Small helpers
-# --------------------------------------------------------------------------- #
-def log(msg, quiet=False):
-    if not quiet:
-        print(msg, file=sys.stderr, flush=True)
-
-
-def parse_dt(value):
-    if not value or not isinstance(value, str):
-        return None
-    v = value.strip().replace("Z", "+00:00")
-    m = re.match(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(\.\d+)?(.*)$", v)
-    if not m:
-        try:
-            return datetime.strptime(v[:10], "%Y-%m-%d").replace(tzinfo=UTC)
-        except ValueError:
-            return None
-    frac = (m.group(3) or "")[:7]
-    tz = m.group(4) or "+00:00"
-    try:
-        dt = datetime.fromisoformat("%sT%s%s%s" % (m.group(1), m.group(2), frac, tz))
-    except ValueError:
-        return None
-    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
-
-
-def iso(dt):
-    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if dt else None
-
-
-def pct(part, whole):
-    return round(part * 100.0 / whole, 1) if whole else None
-
-
-def percentile(values, q):
-    vals = sorted(v for v in values if v is not None)
-    if not vals:
-        return None
-    k = (len(vals) - 1) * q
-    lo, hi = int(math.floor(k)), int(math.ceil(k))
-    return vals[lo] if lo == hi else vals[lo] + (vals[hi] - vals[lo]) * (k - lo)
-
-
 def worst(statuses):
     known = [s for s in statuses if s]
     return min(known, key=lambda s: STATUS_RANK[s]) if known else "unknown"
-
-
-def grade_high(value, warn, fail):
-    """Higher is worse."""
-    if value is None:
-        return "unknown"
-    return "fail" if value >= fail else ("warn" if value >= warn else "ok")
-
-
-def grade_low(value, warn, fail):
-    """Lower is worse."""
-    if value is None:
-        return "unknown"
-    return "fail" if value <= fail else ("warn" if value <= warn else "ok")
-
-
-def gib(b):
-    return round(b / 1024.0 ** 3, 2) if b is not None else None
-
-
-def short(text, n=240):
-    text = re.sub(r"\s+", " ", str(text or "")).strip()
-    return text if len(text) <= n else text[:n - 1] + "..."
-
-
-# --------------------------------------------------------------------------- #
-# HTTP client (read-only, AAP APIs only)
-# --------------------------------------------------------------------------- #
-class ApiError(Exception):
-    def __init__(self, msg, code=None):
-        super().__init__(msg)
-        self.code = code
-
-
-class Http:
-    """Read-only HTTP client.
-
-    Only GET is implemented - there is deliberately no post/put/patch/delete method, and
-    urlopen() is always given a Request with method="GET". Authentication is a bearer token
-    only (no passwords), so a read-scoped AAP token for a Platform Auditor user is enough.
-    One client per AAP instance; each carries its own token, CA bundle and time budget.
-    """
-    METHOD = "GET"
-
-    def __init__(self, label, base, token=None, verify=True, ca_bundle=None, timeout=30, retries=2,
-                 deadline=None):
-        base = (base or "").strip().rstrip("/")
-        if base and not re.match(r"^https?://", base, flags=re.I):
-            base = "https://" + base
-        self.label, self.base = label, base
-        self.token = token
-        self.timeout, self.retries = timeout, retries
-        if verify:
-            self.ctx = ssl.create_default_context(cafile=ca_bundle) if ca_bundle else ssl.create_default_context()
-        else:
-            self.ctx = ssl.create_default_context()
-            self.ctx.check_hostname = False
-            self.ctx.verify_mode = ssl.CERT_NONE
-        self.requests = 0
-        self.ok = 0  # successful responses (used for the "API reachable" check)
-        self.truncated = set()
-        self.deadline = deadline  # time.monotonic() value after which no new request is started
-
-    def _headers(self, accept):
-        h = {"Accept": accept, "User-Agent": "aap-health-dashboard/" + VERSION}
-        if self.token:
-            h["Authorization"] = "Bearer " + self.token
-        return h
-
-    def url(self, path, params=None):
-        u = path if re.match(r"^https?://", path) else self.base + path
-        if params:
-            u += ("&" if "?" in u else "?") + parse.urlencode(params, doseq=True)
-        return u
-
-    def get(self, path, params=None, accept="application/json", raw=False):
-        """Returns (body, latency_ms). Raises ApiError."""
-        u = self.url(path, params)
-        last, code = None, None
-        for attempt in range(self.retries + 1):
-            t0 = time.monotonic()
-            if self.deadline and t0 > self.deadline:
-                raise ApiError("%s: instance time budget exhausted (settings.instance_time_budget_s)" % self.label,
-                               None)
-            try:
-                self.requests += 1
-                req = request.Request(u, headers=self._headers(accept), method=self.METHOD)
-                with request.urlopen(req, timeout=self.timeout, context=self.ctx) as resp:
-                    body = resp.read().decode("utf-8", "replace")
-                    ms = round((time.monotonic() - t0) * 1000.0, 1)
-                    self.ok += 1
-                    return (body if raw else json.loads(body)), ms
-            except error.HTTPError as exc:
-                code = exc.code
-                if exc.code in (401, 403, 404):
-                    hint = {401: "token rejected", 403: "permission denied",
-                            404: "not found (component not installed or wrong path)"}[exc.code]
-                    raise ApiError("HTTP %d %s: %s" % (exc.code, hint, u), exc.code)
-                last = "HTTP %d" % exc.code
-                if exc.code == 500 and attempt == self.retries:
-                    try:
-                        body = exc.read().decode("utf-8", "replace")
-                        return (body if raw else json.loads(body)), None
-                    except Exception:  # noqa: BLE001
-                        pass
-            except (error.URLError, OSError, ValueError) as exc:
-                last = str(getattr(exc, "reason", exc))
-            if attempt < self.retries:
-                time.sleep(min(2 ** attempt, 6))
-        raise ApiError("%s (%s after %d attempts)" % (u, last, self.retries + 1), code)
-
-    def json(self, path, params=None):
-        return self.get(path, params)[0]
-
-    def text(self, path, params=None, accept="text/plain"):
-        return self.get(path, params, accept=accept, raw=True)[0]
-
-    def count(self, path, params=None, style="drf"):
-        q = dict(params or {})
-        if style == "pulp":
-            q["limit"] = 1
-        else:
-            q["page_size"] = 1
-        data = self.json(path, q)
-        if "meta" in data and isinstance(data["meta"], dict):
-            return int(data["meta"].get("count", 0))
-        return int(data.get("count", 0))
-
-    def iter(self, path, params=None, page_size=200, max_items=None, style="drf"):
-        """DRF (controller/gateway/eda: page_size + next) or pulp (limit/offset + next)."""
-        q = dict(params or {})
-        if style == "pulp":
-            q["limit"] = page_size
-        else:
-            q["page_size"] = page_size
-        u, seen = self.url(path, q), 0
-        while u:
-            data = self.json(u)
-            items = data.get("results")
-            if items is None:
-                items = data.get("data", [])
-            for item in items:
-                yield item
-                seen += 1
-                if max_items and seen >= max_items:
-                    self.truncated.add(path)
-                    return
-            nxt = data.get("next") or ((data.get("links") or {}).get("next"))
-            if nxt and not re.match(r"^https?://", nxt):
-                nxt = self.base + (nxt if nxt.startswith("/") else "/" + nxt)
-            u = nxt
-
-
-def tls_expiry(host, port=443, timeout=10):
-    """Return (not_after datetime, issuer, subject) for host:port - works for untrusted certs."""
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    with socket.create_connection((host, port), timeout=timeout) as sock:
-        with ctx.wrap_socket(sock, server_hostname=host) as tls:
-            der = tls.getpeercert(binary_form=True)
-    pem = ssl.DER_cert_to_PEM_cert(der)
-    fd, path = tempfile.mkstemp(suffix=".pem")
-    try:
-        with os.fdopen(fd, "w") as fh:
-            fh.write(pem)
-        info = ssl._ssl._test_decode_cert(path)  # noqa: SLF001 - stdlib only, no cryptography lib
-    finally:
-        os.unlink(path)
-    not_after = datetime.fromtimestamp(ssl.cert_time_to_seconds(info["notAfter"]), UTC)
-
-    def name(seq):
-        return ", ".join("%s=%s" % kv for rdn in seq or () for kv in rdn)
-    return not_after, name(info.get("issuer")), name(info.get("subject"))
-
-
-def prom_metrics(text):
-    """Parse Prometheus text exposition -> {metric: [(labels dict, value)]}."""
-    out = defaultdict(list)
-    for line in (text or "").splitlines():
-        if not line or line.startswith("#"):
-            continue
-        m = re.match(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{(.*)\})?\s+([-+0-9.eEInfNa]+)", line)
-        if not m:
-            continue
-        labels = dict(re.findall(r'(\w+)="((?:[^"\\]|\\.)*)"', m.group(3) or ""))
-        try:
-            out[m.group(1)].append((labels, float(m.group(4))))
-        except ValueError:
-            pass
-    return out
-
-
-# --------------------------------------------------------------------------- #
-# Secrets
-# --------------------------------------------------------------------------- #
-def default_token_env(name):
-    return "AAP_" + re.sub(r"[^A-Z0-9]", "_", name.upper()) + "_TOKEN"
-
-
-def lookup_secret(name):
-    """Environment variable first, then the JSON blob in AAP_HEALTH_SECRETS_JSON."""
-    if not name:
-        return None
-    if os.environ.get(name):
-        return os.environ[name].strip()
-    blob = os.environ.get("AAP_HEALTH_SECRETS_JSON")
-    if blob:
-        try:
-            val = json.loads(blob).get(name)
-            return val.strip() if isinstance(val, str) and val.strip() else None
-        except ValueError:
-            return None
-    return None
-
-
-def resolve_token(env):
-    """Token for one instance -> (token or None, human-readable source, warning or "").
-
-    Order: aap_token_file, then the variable in aap_token_env (default AAP_<NAME>_TOKEN),
-    then AAP_HEALTH_SECRETS_JSON. The token itself is never logged or written to the site.
-    """
-    warn = ""
-    path = env.get("aap_token_file")
-    if path:
-        try:
-            st = os.stat(path)
-            if st.st_mode & 0o077:
-                warn = "token file %s is readable by group/other (chmod 600)" % path
-            with open(path, encoding="utf-8") as fh:
-                tok = fh.read().strip()
-            if tok:
-                return tok, "file " + path, warn
-            warn = "token file %s is empty" % path
-        except OSError as exc:
-            warn = "token file %s unreadable: %s" % (path, exc.strerror or exc)
-    var = env.get("aap_token_env") or default_token_env(env["name"])
-    tok = lookup_secret(var)
-    if tok:
-        return tok, "variable " + var, warn
-    where = ("file %s or " % path if path else "") + "variable " + var
-    return None, where, warn
-
-
-# --------------------------------------------------------------------------- #
-# Collector base - one instance per environment, subclassed by each dashboard
-# --------------------------------------------------------------------------- #
-class BaseCollector:
-    """Holds the checks, metrics and details collected for one environment.
-
-    Subclasses build their own read-only Http clients in setup() and implement run().
-    """
-
-    def __init__(self, env, settings, thresholds, now, previous, quiet=False):
-        self.env, self.s, self.t, self.now = env, settings, thresholds, now
-        self.prev = previous or {}
-        self.quiet = quiet
-        self.checks, self.metrics, self.details, self.errors = [], {}, {}, []
-        self.info = {}
-        self.verify = env.get("verify_tls", True)
-        self.ca = env.get("ca_bundle")
-        self.timeout = int(env.get("timeout", 30))
-        budget = float(env.get("time_budget_s") or settings.get("instance_time_budget_s") or 0)
-        self.deadline = time.monotonic() + budget if budget > 0 else None
-        self.since24 = now - timedelta(hours=24)
-        self.since30 = now - timedelta(days=30)
-        self.setup()
-
-    def setup(self):
-        pass
-
-    def run(self):
-        raise NotImplementedError
-
-    # ---- bookkeeping -------------------------------------------------------- #
-    def add(self, cid, comp, title, status, value="", detail="", hint="", sev="major", src=""):
-        self.checks.append({"id": cid, "component": comp, "title": title, "status": status,
-                            "severity": sev, "value": "" if value is None else str(value),
-                            "detail": short(detail, 600), "hint": hint, "source": src})
-
-    def m(self, key, value):
-        if value is not None:
-            self.metrics[key] = round(value, 3) if isinstance(value, float) else value
-
-    def section(self, comp, title, fn):
-        t0 = time.monotonic()
-        try:
-            fn()
-        except ApiError as exc:
-            self._section_error(comp, title, exc, exc.code)
-        except Exception as exc:  # noqa: BLE001 - one broken section must not kill the run
-            self._section_error(comp, title, exc, None)
-        log("    %-10s %-38s %5.1fs" % (comp, title, time.monotonic() - t0), self.quiet)
-
-    def _section_error(self, comp, title, exc, code):
-        msg = short(exc, 300)
-        rbac = code in (401, 403)
-        self.errors.append({"component": comp, "section": title, "error": msg})
-        hint = ("Grant the Platform Auditor role and use a read-scoped token (docs/RBAC.md)" if rbac else
-                "Check connectivity, DNS, proxy and the aap_url of this instance in environments.json")
-        self.add("%s.collect.%s" % (comp, re.sub(r"\W+", "_", title.lower())), comp,
-                 "Collect: " + title, "unknown", "error", msg, hint, "minor")
-
-    def optional(self, comp, cid, title, fn, src, sev="minor"):
-        """Optional checks: a 403 or 404 becomes 'unknown', never a failure."""
-        try:
-            fn()
-        except ApiError as exc:
-            if exc.code in (401, 403):
-                self.add(cid, comp, title, "unknown", "no access", short(exc, 200),
-                         "Optional check: the token's user needs the Platform Auditor role (docs/RBAC.md)",
-                         sev, src)
-            elif exc.code == 404:
-                self.add(cid, comp, title, "unknown", "not available", short(exc, 200),
-                         "API not present on this cluster", sev, src)
-            else:
-                self.errors.append({"component": comp, "section": title, "error": short(exc, 300)})
-                self.add(cid, comp, title, "unknown", "error", short(exc, 200), "", sev, src)
-        except Exception as exc:  # noqa: BLE001
-            self.errors.append({"component": comp, "section": title, "error": short(exc, 300)})
-            self.add(cid, comp, title, "unknown", "error", short(exc, 200), "", sev, src)
-
 
 
 # --------------------------------------------------------------------------- #
@@ -725,18 +374,6 @@ STATUS_LABEL = {"ok": "OK", "warn": "Warning", "fail": "Fail", "unknown": "Unkno
 
 def esc(x):
     return html.escape("" if x is None else str(x))
-
-
-def num(x, suffix=""):
-    if x is None:
-        return "&mdash;"
-    if isinstance(x, float):
-        if math.isnan(x):
-            return "&mdash;"
-        if x == int(x) and abs(x) < 1e15:
-            return "{:,}{}".format(int(x), suffix)
-        return "{:,.1f}{}".format(x, suffix)
-    return "{:,}{}".format(x, suffix)
 
 
 def pill(status):
@@ -1095,7 +732,7 @@ def render_env(spec, s, snaps, hist, cfg, now, args):
         len(dates), "".join(charts)))
     parts = ['<details><summary>%s (%d)</summary>%s</details>' % (esc(title_), len(rows), table(
         headers, rows, nums, tall=True)) for title_, headers, rows, nums in spec.env_details(s)]
-    P.append('<section class="card"><h2>Detail for platform engineers and support</h2>%s</section>' % "".join(parts))
+    P.append('<section class="card"><h2>Diagnostics for platform engineers and support</h2><p class="sub">Gathered on every run by the collectors in this repository (collectors/*.py).</p>%s</section>' % "".join(parts))
     P.append(footer(cfg, cfg["settings"], args, "../"))
     return page("%s - AAP health" % s["label"], "".join(P))
 
@@ -1221,7 +858,7 @@ def collect_env(spec, env, cfg, now, prev, quiet):
         for k in ("minutes_saved_per_job", "check_tls_cert"):
             if k in env:
                 settings[k] = env[k]
-        col = spec.collector(env, settings, t, now, prev, quiet).run()
+        col = collectors.run_instance(env, settings, t, now, prev, quiet)
         return build_snapshot(env, col, now, settings, spec.headline)
     except Exception as exc:  # noqa: BLE001 - isolate instances from each other
         log("  [%s] collector crashed: %s" % (env["name"], exc))
@@ -1263,6 +900,10 @@ def check_config(cfg):
         if e.get("ca_bundle") and not os.path.exists(e["ca_bundle"]):
             print("%-14s ca_bundle %s does not exist" % ("", e["ca_bundle"]))
             ok = False
+    print()
+    print("Collectors run for every instance (all part of this repository):")
+    for name, path, title in collectors.describe():
+        print("  %-11s %-24s %s" % (name, title, os.path.relpath(path, HERE)))
     print("config OK" if ok else "config has problems (see above)")
     return 0 if ok else 2
 
@@ -1374,573 +1015,6 @@ def _run(spec, cfg, envs, args, out):
     return 0
 
 
-class AapCollector(BaseCollector):
-    def setup(self):
-        env = self.env
-        token, self.token_source, self.token_warning = resolve_token(env)
-        self.aap = Http(env["name"], env["aap_url"], token, self.verify, self.ca, self.timeout,
-                        int(env.get("retries", 2)), self.deadline)
-        self.ctl = env.get("controller_prefix", "/api/controller/v2")
-        self.eda = env.get("eda_prefix", "/api/eda/v1")
-        self.hub = env.get("hub_prefix", "/api/galaxy")
-        self.gw = env.get("gateway_prefix", "/api/gateway/v1")
-
-    def run(self):
-        log("  [%s] collecting %s" % (self.env["name"], self.aap.base), self.quiet)
-        self.info["token_source"] = self.token_source
-        if self.env.get("site"):
-            self.info["site"] = self.env["site"]
-        if not self.aap.token:
-            self.add("gateway.token", "gateway", "AAP API token configured", "fail", "missing",
-                     "No token in %s" % self.token_source,
-                     "Create a read-scoped token for this instance's Platform Auditor user (docs/RBAC.md)", "critical")
-            return self
-        if self.token_warning:
-            self.add("gateway.token_file", "gateway", "Token file protected", "warn", "permissions",
-                     self.token_warning, "chown aaphealth and chmod 600 the token file", "minor")
-        if self.s.get("check_tls_cert", True) and self.aap.base.lower().startswith("https://"):
-            self.section("gateway", "gateway TLS certificate", self.gateway_tls)
-        self.section("gateway", "gateway status and identity", self.gateway)
-        if not self.aap.ok:
-            err = next((e["error"] for e in self.errors), "no response")
-            self.add("gateway.reachable", "gateway", "AAP API reachable", "fail", "unreachable", err,
-                     "Instance down or unreachable from the dashboard server: check DNS, firewall, proxy, the "
-                     "platform gateway and aap_url. Remaining checks were skipped for this run.", "critical",
-                     "aap_gw_status")
-            return self
-        self.add("gateway.reachable", "gateway", "AAP API reachable", "ok", "%s" % self.aap.base.split("://")[-1],
-                 "", "", "critical", "aap_gw_status")
-        self.section("controller", "controller cluster and capacity", self.controller_cluster)
-        self.section("controller", "controller metrics endpoint", self.controller_metrics)
-        self.section("controller", "operator database load", self.controller_db_load)
-        self.section("controller", "controller jobs", self.controller_jobs)
-        self.section("controller", "controller content and schedules", self.controller_content)
-        self.section("controller", "controller subscription", self.controller_license)
-        if self.env.get("eda_enabled", True):
-            self.section("eda", "event-driven ansible", self.eda_checks)
-        if self.env.get("hub_enabled", True):
-            self.section("hub", "automation hub", self.hub_checks)
-        return self
-
-    def gateway_tls(self):
-        """Expiry of the certificate the platform gateway presents (TLS handshake only, no HTTP)."""
-        t = self.t
-        u = parse.urlparse(self.aap.base)
-        host, port = u.hostname, u.port or 443
-        not_after, issuer, _subject = tls_expiry(host, port, self.timeout)
-        days = round((not_after - self.now).total_seconds() / 86400.0, 1)
-        self.m("gw.cert_days_left", days)
-        self.info["cert_expires"] = not_after.strftime("%Y-%m-%d")
-        self.add("gateway.tls_cert", "gateway", "Gateway TLS certificate not expiring",
-                 grade_low(days, t["cert_warn_days"], t["cert_fail_days"]), "%s days" % num(days),
-                 "expires %s; issuer %s" % (iso(not_after), issuer),
-                 "Renew the platform gateway certificate before it expires", "major", "")
-
-    def controller_db_load(self):
-        """Red Hat: the operator-deployed PostgreSQL is sized for max_connections 100 and up to
-        100 concurrent jobs. Set "database": "external" (or "installer-managed") for instances
-        that do not use the operator-deployed database; the check is then informational."""
-        t = self.t
-        mode = self.env.get("database", "operator-managed")
-        if mode != "operator-managed":
-            self.add("controller.operator_db_load", "controller", "Operator-managed database load within limits",
-                     "ok", "%s database" % mode, "environments.json: database = %s" % mode, "", "minor",
-                     "aap_topology")
-            return
-        reasons = []
-        conns = self.metrics.get("ctl.db_connections")
-        if conns is not None:
-            p_ = pct(conns, t["operator_db_max_connections"])
-            self.m("ctl.db_connections_pct", p_)
-            if p_ >= t["db_connections_warn_pct"]:
-                reasons.append("controller DB connections %d of %d" % (conns, t["operator_db_max_connections"]))
-        cap = sum(int(r.get("capacity") or 0) for r in self.details.get("instance_groups") or []
-                  if not r.get("container_group"))
-        self.m("ctl.capacity_total", cap)
-        if cap > t["operator_db_max_concurrent_jobs"]:
-            reasons.append("controller capacity %d > %d concurrent jobs" % (cap, t["operator_db_max_concurrent_jobs"]))
-        self.add("controller.operator_db_load", "controller", "Operator-managed database load within limits",
-                 "warn" if reasons else "ok", "%s connections" % num(conns) if conns is not None else "n/a",
-                 "; ".join(reasons) or "max_connections 100 and 100 concurrent jobs not exceeded",
-                 "Red Hat: move to an external PostgreSQL when a limit is exceeded. Set \"database\": \"external\" "
-                 "in environments.json when it already is.", "major", "aap_topology")
-
-    # ======================================================================= #
-    # Platform gateway
-    # ======================================================================= #
-    def gateway(self):
-        t, a = self.t, self.aap
-        data, ms = a.get(self.gw + "/status/")
-        self.m("gw.latency_ms", ms)
-        services = data.get("services") or []
-        if isinstance(services, dict):
-            services = [dict(v, service_name=k) if isinstance(v, dict) else {"service_name": k, "status": v}
-                        for k, v in services.items()]
-        bad = []
-        for svc in services:
-            name = svc.get("service_name") or svc.get("name") or "service"
-            st = str(svc.get("status", "")).lower()
-            if name.lower() == "redis":
-                mode = (svc.get("response") or {}).get("mode") or svc.get("mode")
-                if mode:
-                    self.info["redis_mode"] = mode
-            if st not in ("good", "ok", "healthy", "online"):
-                bad.append("%s=%s" % (name, st or "unknown"))
-        top = str(data.get("status", "good" if not bad else "degraded")).lower()
-        status = "ok" if not bad and top in ("good", "ok", "healthy") else "fail"
-        self.add("gateway.status", "gateway", "Gateway status endpoint (all services good)", status,
-                 top, "; ".join(bad) or "%d services reporting good" % len(services),
-                 "Run python/01_aap_api_health_check.py and check the failing services", "critical",
-                 "aap_gw_status")
-        self.m("gw.services_down", len(bad))
-        self.add("gateway.latency", "gateway", "Gateway API response time",
-                 grade_high(ms, t["api_latency_warn_ms"], t["api_latency_fail_ms"]), "%s ms" % ms,
-                 "warn >= %s ms, fail >= %s ms" % (t["api_latency_warn_ms"], t["api_latency_fail_ms"]),
-                 "Check gateway pod CPU/memory and the database; see Performance considerations", "minor",
-                 "aap_perf")
-        me = a.json(self.gw + "/me/")
-        user = (me.get("results") or [me])[0] if isinstance(me, dict) else {}
-        self.info["api_user"] = user.get("username")
-        self.add("gateway.token_valid", "gateway", "API token valid", "ok", user.get("username") or "valid",
-                 "", "", "critical")
-        if user.get("is_superuser"):
-            self.add("gateway.least_privilege", "gateway", "Dashboard token is read-only (least privilege)",
-                     "warn", "superuser",
-                     "The dashboard token belongs to a superuser. Every call is a GET, so a read-scoped "
-                     "token for a Platform Auditor user is enough.",
-                     "Create an Auditor user and a token with scope=read (docs/RBAC.md)", "minor")
-        else:
-            self.add("gateway.least_privilege", "gateway", "Dashboard token is read-only (least privilege)",
-                     "ok", "auditor" if user.get("is_system_auditor") else "non-admin", "", "", "minor")
-        total = active = 0
-        cutoff = self.now - timedelta(days=int(self.s["active_user_days"]))
-        for u in a.iter(self.gw + "/users/", max_items=self.s["max_objects"]):
-            total += 1
-            ll = parse_dt(u.get("last_login"))
-            if ll and ll >= cutoff:
-                active += 1
-        self.m("gw.users_total", total)
-        self.m("gw.users_active_30d", active)
-        try:
-            self.m("gw.orgs", a.count(self.gw + "/organizations/"))
-        except ApiError:
-            pass
-
-    # ======================================================================= #
-    # Automation controller
-    # ======================================================================= #
-    def controller_cluster(self):
-        t, a, c = self.t, self.aap, self.ctl
-        ping, ms = a.get(c + "/ping/")
-        self.m("ctl.latency_ms", ms)
-        self.info["controller_version"] = ping.get("version")
-        self.info["controller_ha"] = ping.get("ha")
-        hb_bad, ages = [], []
-        for inst in ping.get("instances") or []:
-            hb = parse_dt(inst.get("heartbeat"))
-            age = (self.now - hb).total_seconds() if hb else None
-            if age is not None:
-                ages.append(age)
-            if inst.get("node_type") in ("control", "hybrid", "execution") and (
-                    age is None or age >= t["heartbeat_warn_s"]):
-                hb_bad.append("%s (%s)" % (inst.get("node"), "no heartbeat" if age is None else "%ds" % age))
-        oldest = max(ages) if ages else None
-        st = "ok" if not hb_bad else grade_high(oldest or 10 ** 9, t["heartbeat_warn_s"], t["heartbeat_fail_s"])
-        self.add("controller.heartbeat", "controller", "Instance heartbeats current (ping)", st,
-                 "%d instances" % len(ping.get("instances") or []), "; ".join(hb_bad) or
-                 "oldest heartbeat %ss" % (int(oldest) if oldest is not None else "n/a"),
-                 "Stale heartbeat = instance lost; check the controller task pod logs", "critical", "aap_cluster")
-
-        insts = list(a.iter(c + "/instances/", max_items=2000))
-        bad, stale, errors_ = [], [], []
-        enabled = [i for i in insts if i.get("enabled", True) and i.get("node_type") != "hop"]
-        for i in enabled:
-            state = i.get("node_state") or "ready"
-            if state not in ("ready", "installed", "provisioning"):
-                bad.append("%s=%s" % (i.get("hostname"), state))
-            if i.get("errors"):
-                errors_.append("%s: %s" % (i.get("hostname"), short(i.get("errors"), 120)))
-            lhc = parse_dt(i.get("last_health_check"))
-            if lhc and (self.now - lhc).total_seconds() > t["instance_health_check_stale_h"] * 3600:
-                stale.append(i.get("hostname"))
-        self.m("ctl.instances", len(enabled))
-        self.m("ctl.instances_unhealthy", len(bad) + len(errors_))
-        self.add("controller.instances", "controller", "Instances ready with no health-check errors",
-                 "fail" if (bad or errors_) else "ok", "%d/%d ready" % (len(enabled) - len(bad), len(enabled)),
-                 "; ".join(bad + errors_) or "all enabled instances ready",
-                 "Run python/03_aap_instance_capacity_report.py; check instance errors in the UI",
-                 "critical", "aap_cluster")
-        self.add("controller.health_check_age", "controller", "Instance health checks recent",
-                 "warn" if stale else "ok", "%d stale" % len(stale), ", ".join(stale[:10]) or
-                 "all checked within %sh" % t["instance_health_check_stale_h"],
-                 "Health checks run automatically; a stale one points at a stuck dispatcher", "minor",
-                 "aap_cluster")
-        jobs_running = sum(int(i.get("jobs_running") or 0) for i in insts)
-        self.m("ctl.jobs_running", jobs_running)
-        self.details["instances"] = [
-            {"hostname": i.get("hostname"), "type": i.get("node_type"), "state": i.get("node_state"),
-             "enabled": i.get("enabled"), "capacity": i.get("capacity"),
-             "used": i.get("consumed_capacity"), "remaining_pct": i.get("percent_capacity_remaining"),
-             "jobs_running": i.get("jobs_running"), "version": i.get("version"),
-             "last_health_check": i.get("last_health_check")} for i in insts[:200]]
-
-        groups = list(a.iter(c + "/instance_groups/", max_items=500))
-        worst_pct, rows = None, []
-        for g in groups:
-            cap = g.get("capacity") or 0
-            used = g.get("consumed_capacity") or 0
-            used_pct = pct(used, cap) if cap else None
-            if g.get("percent_capacity_remaining") is not None and cap:
-                used_pct = round(100 - float(g["percent_capacity_remaining"]), 1)
-            rows.append({"name": g.get("name"), "container_group": g.get("is_container_group"),
-                         "capacity": cap, "used": used, "used_pct": used_pct,
-                         "running": g.get("jobs_running"), "instances": g.get("instances")})
-            if not g.get("is_container_group") and used_pct is not None:
-                worst_pct = used_pct if worst_pct is None else max(worst_pct, used_pct)
-        self.details["instance_groups"] = rows
-        self.m("ctl.capacity_used_pct", worst_pct)
-        self.add("controller.capacity", "controller", "Instance group capacity headroom",
-                 grade_high(worst_pct, t["capacity_warn_pct"], t["capacity_fail_pct"]),
-                 "%s%% used" % worst_pct if worst_pct is not None else "n/a",
-                 "Highest non-container instance group. Container groups are not capacity bound.",
-                 "Scale task replicas or raise task_resource_requirements limits; "
-                 "python/03_aap_instance_capacity_report.py", "major", "aap_perf")
-
-    def controller_metrics(self):
-        t = self.t
-        text = self.aap.text(self.ctl + "/metrics/")
-        pm = prom_metrics(text)
-
-        def mx(name):
-            vals = [v for _, v in pm.get(name, []) if not math.isnan(v)]
-            return max(vals) if vals else None
-
-        def sm(name):
-            vals = [v for _, v in pm.get(name, []) if not math.isnan(v)]
-            return sum(vals) if vals else None
-        lag = mx("callback_receiver_event_processing_avg_seconds")
-        queue = mx("callback_receiver_events_queue_size_redis")
-        dbc = sm("awx_database_connections_total")
-        self.m("ctl.event_lag_s", lag)
-        self.m("ctl.callback_queue", queue)
-        self.m("ctl.db_connections", dbc)
-        self.m("ctl.sessions", sm("awx_sessions_total"))
-        self.m("ctl.remaining_capacity", sm("awx_instance_remaining_capacity"))
-        self.m("ctl.pending_metric", sm("awx_pending_jobs_total"))
-        self.add("controller.event_lag", "controller", "Job event processing lag",
-                 grade_high(lag, t["event_lag_warn_s"], t["event_lag_fail_s"]),
-                 "%.2f s" % lag if lag is not None else "n/a",
-                 "callback_receiver_event_processing_avg_seconds. Red Hat: a large number means high "
-                 "lag; job output lags behind the job.",
-                 "Add task capacity / callback receiver workers; reduce verbosity", "major", "aap_monitor")
-        self.add("controller.callback_queue", "controller", "Redis callback receiver queue",
-                 grade_high(queue, t["callback_queue_warn"], t["callback_queue_fail"]),
-                 "%d events" % queue if queue is not None else "n/a",
-                 "callback_receiver_events_queue_size_redis. Red Hat: a large queue risks Redis "
-                 "running out of memory.",
-                 "Check Redis memory limits and the callback receiver; python/26_* dispatcher checker",
-                 "major", "aap_monitor")
-        self.info["metrics_series"] = len(pm)
-
-    def controller_jobs(self):
-        t, a, c = self.t, self.aap, self.ctl
-        s24, s30 = iso(self.since24), iso(self.since30)
-        statuses = Counter()
-        durations, launch = [], Counter()
-        fail_by_tpl = Counter()
-        for j in a.iter(c + "/jobs/", {"finished__gt": s24, "order_by": "-finished"},
-                        max_items=self.s["max_jobs"]):
-            statuses[j.get("status")] += 1
-            if j.get("elapsed") is not None:
-                durations.append(float(j["elapsed"]))
-            launch[j.get("launch_type") or "unknown"] += 1
-            if j.get("status") in ("failed", "error"):
-                fail_by_tpl[j.get("name") or "unknown"] += 1
-        ok_, failed = statuses["successful"], statuses["failed"] + statuses["error"]
-        finished = ok_ + failed
-        rate = pct(ok_, finished)
-        self.m("ctl.jobs_24h", sum(statuses.values()))
-        self.m("ctl.jobs_success_24h", ok_)
-        self.m("ctl.jobs_failed_24h", failed)
-        self.m("ctl.jobs_canceled_24h", statuses["canceled"])
-        self.m("ctl.success_rate_24h", rate)
-        self.m("ctl.job_avg_s", round(statistics.mean(durations), 1) if durations else None)
-        self.m("ctl.job_p95_s", round(percentile(durations, 0.95), 1) if durations else None)
-        self.details["launch_types"] = dict(launch)
-        self.details["top_failing_templates"] = fail_by_tpl.most_common(10)
-        if finished < t["job_success_min_jobs"]:
-            st = "ok" if failed == 0 else "warn"
-        else:
-            st = ("ok" if rate >= t["job_success_warn_pct"] else
-                  "warn" if rate >= t["job_success_fail_pct"] else "fail")
-        self.add("controller.job_success", "controller", "Job success rate (24h)", st,
-                 "%s%% of %d" % (rate, finished) if rate is not None else "no jobs",
-                 "Top failing: " + ", ".join("%s (%d)" % kv for kv in fail_by_tpl.most_common(5))
-                 if fail_by_tpl else "no failed jobs",
-                 "Run python/05_aap_stuck_job_finder.py and the job failure analyzer in the toolkit",
-                 "major", "aap_monitor")
-        # 30-day volume via counts (cheap)
-        try:
-            j30 = a.count(c + "/jobs/", {"finished__gt": s30})
-            ok30 = a.count(c + "/jobs/", {"finished__gt": s30, "status": "successful"})
-            f30 = a.count(c + "/jobs/", {"finished__gt": s30, "status__in": "failed,error"})
-            self.m("ctl.jobs_30d", j30)
-            self.m("ctl.success_rate_30d", pct(ok30, ok30 + f30))
-            self.m("ctl.jobs_success_30d", ok30)
-        except ApiError:
-            pass
-        try:
-            self.m("ctl.workflow_jobs_24h", a.count(c + "/workflow_jobs/", {"finished__gt": s24}))
-        except ApiError:
-            pass
-        # Pending / waiting now (stuck jobs)
-        pend = list(a.iter(c + "/unified_jobs/", {"status__in": "pending,waiting", "order_by": "created"},
-                           max_items=2000))
-        oldest_min = None
-        if pend:
-            created = parse_dt(pend[0].get("created"))
-            oldest_min = round((self.now - created).total_seconds() / 60.0, 1) if created else None
-        self.m("ctl.pending", len(pend))
-        self.m("ctl.oldest_pending_min", oldest_min)
-        self.add("controller.pending", "controller", "No stuck pending jobs",
-                 "ok" if not pend else grade_high(oldest_min or 0, t["pending_warn_min"], t["pending_fail_min"]),
-                 "%d pending" % len(pend),
-                 "oldest waiting %s min" % oldest_min if pend else "queue empty",
-                 "Pending jobs mean no capacity or a blocked dependency: python/05_aap_stuck_job_finder.py",
-                 "major", "aap_cluster")
-        running = list(a.iter(c + "/unified_jobs/", {"status": "running"}, max_items=2000))
-        long_ = []
-        for j in running:
-            st_ = parse_dt(j.get("started"))
-            if st_ and (self.now - st_).total_seconds() > t["long_running_h"] * 3600:
-                long_.append("%s #%s (%.1fh)" % (j.get("name"), j.get("id"),
-                                                  (self.now - st_).total_seconds() / 3600))
-        self.m("ctl.long_running", len(long_))
-        self.add("controller.long_running", "controller", "No runaway jobs (> %sh)" % t["long_running_h"],
-                 "warn" if long_ else "ok", "%d" % len(long_), "; ".join(long_[:8]) or "none",
-                 "Set job template timeouts; python/05_aap_stuck_job_finder.py", "minor", "aap_monitor")
-
-    def controller_content(self):
-        t, a, c = self.t, self.aap, self.ctl
-        bad_proj = [p.get("name") for p in a.iter(c + "/projects/", {"status__in": "failed,error"}, max_items=500)]
-        self.m("ctl.projects_failed", len(bad_proj))
-        self.add("controller.projects", "controller", "Project syncs healthy",
-                 "warn" if bad_proj else "ok", "%d failed" % len(bad_proj), ", ".join(bad_proj[:10]) or "none",
-                 "Check SCM credentials and reachability from the task pods", "minor", "aap_monitor")
-        bad_inv = [i.get("name") for i in a.iter(c + "/inventory_sources/", {"status__in": "failed,error"},
-                                                  max_items=500)]
-        self.m("ctl.inventory_sources_failed", len(bad_inv))
-        self.add("controller.inventory_sources", "controller", "Inventory source syncs healthy",
-                 "warn" if bad_inv else "ok", "%d failed" % len(bad_inv), ", ".join(bad_inv[:10]) or "none",
-                 "Check cloud credentials / source plugins", "minor", "aap_monitor")
-        missed, enabled = [], 0
-        grace = timedelta(minutes=t["missed_schedule_grace_min"])
-        sched_by_ujt = defaultdict(list)
-        for sc in a.iter(c + "/schedules/", {"enabled": "true"}, max_items=self.s["max_objects"]):
-            enabled += 1
-            sched_by_ujt[sc.get("unified_job_template")].append(sc)
-            nr = parse_dt(sc.get("next_run"))
-            if nr and nr < self.now - grace:
-                missed.append(sc.get("name"))
-        self.m("ctl.schedules_enabled", enabled)
-        self.m("ctl.schedules_missed", len(missed))
-        self.add("controller.schedules", "controller", "Schedules firing on time",
-                 "warn" if missed else "ok", "%d missed of %d" % (len(missed), enabled),
-                 ", ".join(missed[:10]) or "no enabled schedule has a next_run in the past",
-                 "A next_run in the past means the dispatcher/scheduler is not running them", "major",
-                 "aap_monitor")
-        # Built-in cleanup management jobs keep the database small (Red Hat default schedules)
-        sjt = list(a.iter(c + "/system_job_templates/", max_items=50))
-        unscheduled = [s.get("name") for s in sjt
-                       if s.get("job_type") in ("cleanup_jobs", "cleanup_activitystream", "cleanup_sessions",
-                                                "cleanup_tokens")
-                       and not sched_by_ujt.get(s.get("id"))]
-        failed_sys = a.count(c + "/system_jobs/", {"finished__gt": iso(self.now - timedelta(days=7)),
-                                                    "status__in": "failed,error"})
-        st = "warn" if (unscheduled or failed_sys) else ("ok" if sjt else "unknown")
-        self.add("controller.cleanup_jobs", "controller", "Cleanup management jobs scheduled and passing", st,
-                 "%d unscheduled, %d failed (7d)" % (len(unscheduled), failed_sys),
-                 ", ".join(unscheduled) or "job, activity stream, session and token cleanup scheduled",
-                 "Re-enable the default management job schedules; unbounded job events grow the database",
-                 "minor", "aap_topology")
-        for key, path in (("job_templates", "/job_templates/"), ("workflow_templates", "/workflow_job_templates/"),
-                          ("inventories", "/inventories/"), ("hosts", "/hosts/"), ("projects", "/projects/"),
-                          ("credentials", "/credentials/"), ("execution_environments", "/execution_environments/")):
-            try:
-                self.m("ctl." + key, a.count(c + path))
-            except ApiError:
-                pass
-
-    def controller_license(self):
-        t = self.t
-        cfg = self.aap.json(self.ctl + "/config/")
-        li = cfg.get("license_info") or {}
-        self.info["subscription"] = li.get("subscription_name") or li.get("product_name")
-        self.info["controller_version"] = self.info.get("controller_version") or cfg.get("version")
-        remaining = li.get("time_remaining")
-        days = round(float(remaining) / 86400.0, 1) if remaining not in (None, "") else None
-        self.m("ctl.license_days_left", days)
-        compliant = li.get("compliant")
-        st = grade_low(days, t["license_days_warn"], t["license_days_fail"])
-        if compliant is False or li.get("date_expired"):
-            st = "fail"
-        self.add("controller.subscription", "controller", "Subscription valid and compliant", st,
-                 "%s days left" % days if days is not None else "n/a",
-                 "compliant=%s, %s" % (compliant, li.get("subscription_name") or "subscription"),
-                 "Renew or refresh the subscription manifest under Settings > Subscription", "critical",
-                 "aap_lifecycle")
-        licensed = li.get("instance_count")
-        used = li.get("current_instances") if li.get("current_instances") is not None else li.get("automated_instances")
-        self.m("ctl.hosts_licensed", licensed)
-        self.m("ctl.hosts_used", used)
-        usage = pct(used or 0, licensed) if licensed else None
-        self.m("ctl.host_usage_pct", usage)
-        self.add("controller.host_usage", "controller", "Managed hosts within subscription",
-                 grade_high(usage, t["host_usage_warn_pct"], t["host_usage_fail_pct"]),
-                 "%s / %s" % (used, licensed) if licensed else "n/a", "%s%% of licensed nodes used" % usage
-                 if usage is not None else "", "Delete stale hosts (host metrics) or expand the subscription",
-                 "major", "aap_lifecycle")
-
-    # ======================================================================= #
-    # Event-Driven Ansible
-    # ======================================================================= #
-    def eda_checks(self):
-        t, a, e = self.t, self.aap, self.eda
-        try:
-            data, ms = a.get(e + "/status/")
-            good = str((data or {}).get("status", "")).lower() == "good"
-            st = "ok" if good else "fail"
-            if good:
-                st = grade_high(ms, t["api_latency_warn_ms"], t["api_latency_fail_ms"])
-            self.m("eda.latency_ms", ms)
-            self.add("eda.status", "eda", "EDA status endpoint", st, (data or {}).get("status", "error"),
-                     "%s ms" % ms if ms else "HTTP 500 - database or Redis connection failure",
-                     "A slow or 500 response points at the EDA database/Redis; "
-                     "python/26_aap_eda_dispatcher_health_checker.py", "critical", "aap_eda_api")
-        except ApiError as exc:
-            self.add("eda.status", "eda", "EDA status endpoint", "fail", "error", short(exc),
-                     "python/26_aap_eda_dispatcher_health_checker.py", "critical", "aap_eda_api")
-        acts = list(a.iter(e + "/activations/", max_items=self.s["max_objects"]))
-        enabled = [x for x in acts if x.get("is_enabled")]
-        running = [x for x in enabled if x.get("status") == "running"]
-        broken, degraded, restarts = [], [], []
-        for x in enabled:
-            stx = x.get("status")
-            if stx in ("failed", "error", "unresponsive", "workers offline"):
-                broken.append("%s=%s" % (x.get("name"), stx))
-            elif stx not in ("running", "starting", "pending"):
-                degraded.append("%s=%s" % (x.get("name"), stx))
-            if int(x.get("restart_count") or 0) >= t["eda_restart_warn"]:
-                restarts.append("%s (%s)" % (x.get("name"), x.get("restart_count")))
-        self.m("eda.activations", len(acts))
-        self.m("eda.activations_enabled", len(enabled))
-        self.m("eda.activations_running", len(running))
-        self.m("eda.activations_unhealthy", len(broken) + len(degraded))
-        self.add("eda.activations", "eda", "Enabled rulebook activations running",
-                 "fail" if broken else ("warn" if degraded else "ok"),
-                 "%d/%d running" % (len(running), len(enabled)), "; ".join(broken + degraded) or "all running",
-                 "python/24_aap_eda_activation_status_checker.py; check the activation-worker pods",
-                 "major", "aap_eda_api")
-        self.add("eda.restarts", "eda", "Activations not restart-looping", "warn" if restarts else "ok",
-                 "%d" % len(restarts), ", ".join(restarts[:10]) or "none",
-                 "Review the rulebook process logs for the activation", "minor", "aap_eda_api")
-        failed24 = 0
-        for inst in a.iter(e + "/activation-instances/", {"status": "failed"}, max_items=5000):
-            ts = parse_dt(inst.get("ended_at") or inst.get("started_at"))
-            if ts and ts >= self.since24:
-                failed24 += 1
-        self.m("eda.failed_instances_24h", failed24)
-        self.add("eda.failed_instances", "eda", "No failed rulebook processes (24h)",
-                 "warn" if failed24 else "ok", "%d" % failed24, "", "Inspect activation-instance logs",
-                 "minor", "aap_eda_api")
-        fired = 0
-        try:
-            for r in a.iter(e + "/audit-rules/", max_items=20000):
-                ts = parse_dt(r.get("fired_at"))
-                if ts and ts >= self.since24:
-                    fired += 1
-        except ApiError:
-            fired = None
-        self.m("eda.rules_fired_24h", fired)
-        bad_proj = [p.get("name") for p in a.iter(e + "/projects/", max_items=1000)
-                    if p.get("import_state") == "failed"]
-        self.m("eda.projects_failed", len(bad_proj))
-        self.add("eda.projects", "eda", "EDA project imports healthy", "warn" if bad_proj else "ok",
-                 "%d failed" % len(bad_proj), ", ".join(bad_proj[:10]) or "none",
-                 "Re-sync the project; check the SCM credential", "minor", "aap_eda_api")
-        for key, path in (("decision_environments", "/decision-environments/"),
-                          ("event_streams", "/event-streams/")):
-            try:
-                self.m("eda." + key, a.count(e + path))
-            except ApiError:
-                pass
-        self.details["eda_activations"] = [
-            {"name": x.get("name"), "enabled": x.get("is_enabled"), "status": x.get("status"),
-             "restarts": x.get("restart_count"), "message": short(x.get("status_message"), 120)}
-            for x in acts[:200]]
-
-    # ======================================================================= #
-    # Automation hub
-    # ======================================================================= #
-    def hub_checks(self):
-        t, a, h = self.t, self.aap, self.hub
-        st_, ms = a.get(h + "/pulp/api/v3/status/")
-        self.m("hub.latency_ms", ms)
-        workers = st_.get("online_workers") or []
-        apps = st_.get("online_content_apps") or []
-        db = (st_.get("database_connection") or {}).get("connected")
-        redis = (st_.get("redis_connection") or {}).get("connected")
-        problems = []
-        if not workers:
-            problems.append("no online workers")
-        if not apps:
-            problems.append("no online content apps")
-        if db is False:
-            problems.append("database disconnected")
-        if redis is False:
-            problems.append("redis disconnected")
-        self.m("hub.workers", len(workers))
-        self.m("hub.content_apps", len(apps))
-        self.add("hub.status", "hub", "Hub (Pulp) status: workers, content apps, DB, Redis",
-                 "fail" if problems else "ok", "%d workers, %d content apps" % (len(workers), len(apps)),
-                 "; ".join(problems) or "database and redis connected",
-                 "Check the hub-worker / hub-content pods; python/21_aap_hub_sync_task_checker.py",
-                 "critical", "aap_monitor")
-        storage = st_.get("storage") or {}
-        if storage.get("total"):
-            used_pct = pct(storage.get("used") or 0, storage["total"])
-            self.m("hub.storage_used_pct", used_pct)
-            self.m("hub.storage_free_gb", gib(storage.get("free")))
-            self.add("hub.storage", "hub", "Hub artifact storage free",
-                     grade_high(used_pct, t["hub_storage_warn_pct"], t["hub_storage_fail_pct"]),
-                     "%s%% used" % used_pct, "%s GiB free" % gib(storage.get("free")),
-                     "Expand hub file storage (PVC or filesystem) or run orphan cleanup", "major", "aap_perf")
-        tasks = h + "/pulp/api/v3/tasks/"
-        failed = a.count(tasks, {"state": "failed", "finished_at__gte": iso(self.since24)}, style="pulp")
-        self.m("hub.tasks_failed_24h", failed)
-        self.add("hub.tasks_failed", "hub", "No failed hub tasks (24h)", "warn" if failed else "ok",
-                 "%d" % failed, "sync, import and signing tasks",
-                 "python/21_aap_hub_sync_task_checker.py", "minor", "aap_monitor")
-        waiting = list(a.iter(tasks, {"state": "waiting", "ordering": "pulp_created"}, page_size=50,
-                              max_items=500, style="pulp"))
-        oldest = None
-        if waiting:
-            created = parse_dt(waiting[0].get("pulp_created"))
-            oldest = round((self.now - created).total_seconds() / 60.0, 1) if created else None
-        self.m("hub.tasks_waiting", len(waiting))
-        self.add("hub.tasks_waiting", "hub", "Hub task queue draining",
-                 "warn" if oldest and oldest >= t["hub_waiting_task_warn_min"] else "ok",
-                 "%d waiting" % len(waiting), "oldest %s min" % oldest if oldest else "",
-                 "Waiting tasks with workers online usually mean a stuck worker - restart hub-worker",
-                 "minor", "aap_monitor")
-        for key, path in (("collections", "/v3/plugin/ansible/search/collection-versions/"),
-                          ("ee_repositories", "/v3/plugin/execution-environments/repositories/")):
-            try:
-                self.m("hub." + key, a.count(h + path, style="pulp"))
-            except ApiError:
-                pass
-
-
 # --------------------------------------------------------------------------- #
 # Dashboard definition
 # --------------------------------------------------------------------------- #
@@ -1948,7 +1022,6 @@ class AapDashboard:
     """What the overview and instance pages show. One object, used by run_dashboard()."""
     label = "Ansible Automation Platform"
     short = "AAP"
-    collector = AapCollector
     env_chips = (("Site", "site"), ("Controller", "controller_version"), ("API user", "api_user"), ("Redis", "redis_mode"),
                  ("Subscription", "subscription"), ("Certificate expires", "cert_expires"),
                  ("Token from", "token_source"))
@@ -2080,23 +1153,54 @@ class AapDashboard:
         ]
 
     def env_details(self, s):
+        """Diagnostics tables on each instance tab - all gathered by the collectors/ package."""
         D = s["details"]
+        R = lambda k: D.get(k) or []  # noqa: E731
         return [
-            ("Instance groups", ["Name", "Container group", "Capacity", "Used", "Used %", "Running"],
-             [[esc(r["name"]), esc(r["container_group"]), num(r["capacity"]), num(r["used"]), num(r["used_pct"], "%"),
-               num(r["running"])] for r in D.get("instance_groups") or []], (2, 3, 4, 5)),
+            ("Platform services", ["Service", "Status", "URL", "Detail"],
+             [[esc(r["service"]), pill("ok" if r["status"] in ("good", "ok", "healthy", "online") else "fail"),
+               esc(r["url"]), esc(r["detail"])] for r in R("platform_services")], ()),
             ("Instances", ["Hostname", "Type", "State", "Capacity", "Used", "Remaining %", "Jobs", "Last health check"],
              [[esc(r["hostname"]), esc(r["type"]), esc(r["state"]), num(r["capacity"]), num(r["used"]),
                num(r["remaining_pct"]), num(r["jobs_running"]), esc(r["last_health_check"])]
-              for r in D.get("instances") or []], (3, 4, 5, 6)),
+              for r in R("instances")], (3, 4, 5, 6)),
+            ("Instance groups", ["Name", "Container group", "Capacity", "Used", "Used %", "Running"],
+             [[esc(r["name"]), esc(r["container_group"]), num(r["capacity"]), num(r["used"]), num(r["used_pct"], "%"),
+               num(r["running"])] for r in R("instance_groups")], (2, 3, 4, 5)),
+            ("Pending and waiting jobs", ["Job", "Name", "Type", "Status", "Created", "Waiting (min)", "Explanation"],
+             [[esc(str(r["id"])), esc(r["name"]), esc(r["type"]), esc(r["status"]), esc(r["created"]),
+               num(r["waiting_min"]), esc(r["explanation"])] for r in R("pending_jobs")], (5,)),
+            ("Long-running jobs", ["Job", "Name", "Started", "Hours", "Execution node"],
+             [[esc(str(r["id"])), esc(r["name"]), esc(r["started"]), num(r["hours"]), esc(r["node"])]
+              for r in R("long_running_jobs")], (3,)),
+            ("Failed jobs, 24h", ["Job", "Template", "Status", "Finished", "Launch type", "Execution node",
+                                  "Explanation"],
+             [[esc(str(r["id"])), esc(r["name"]), esc(r["status"]), esc(r["finished"]), esc(r["launch_type"]),
+               esc(r["node"]), esc(r["explanation"])] for r in R("failed_jobs")], ()),
             ("Top failing job templates, 24h", ["Template", "Failures"],
-             [[esc(n), num(c)] for n, c in D.get("top_failing_templates") or []], (1,)),
+             [[esc(n), num(c)] for n, c in R("top_failing_templates")], (1,)),
+            ("Failures by execution node, 24h", ["Execution node", "Failures"],
+             [[esc(n), num(c)] for n, c in R("failures_by_node")], (1,)),
             ("Launch types, 24h", ["Launch type", "Jobs"],
              [[esc(k_), num(v)] for k_, v in sorted((D.get("launch_types") or {}).items(), key=lambda x: -x[1])],
              (1,)),
+            ("Controller metrics", ["Metric", "Series", "Max", "Sum"],
+             [[esc(r["metric"]), num(r["series"]), num(r["max"]), num(r["sum"])] for r in R("controller_metrics")],
+             (1, 2, 3)),
             ("EDA activations", ["Name", "Enabled", "Status", "Restarts", "Message"],
              [[esc(r["name"]), esc(r["enabled"]), esc(r["status"]), num(r["restarts"]), esc(r["message"])]
-              for r in D.get("eda_activations") or []], (3,)),
+              for r in R("eda_activations")], (3,)),
+            ("Failed rulebook processes, 24h", ["Instance", "Activation", "Ended", "Message"],
+             [[esc(str(r["id"])), esc(r["activation"]), esc(r["ended"]), esc(r["message"])]
+              for r in R("eda_failed_processes")], ()),
+            ("Hub workers and content apps", ["Name", "Kind", "Last heartbeat"],
+             [[esc(r["name"]), esc(r["kind"]), esc(r["last_heartbeat"])] for r in R("hub_workers")], ()),
+            ("Hub tasks", ["Task", "State", "Time", "Worker", "Error"],
+             [[esc(r["name"]), esc(r["state"]), esc(r["time"]), esc(r["worker"]), esc(r["error"])]
+              for r in R("hub_tasks")], ()),
+            ("Collectors run", ["Collector", "Script", "Status", "Seconds"],
+             [[esc(r["collector"]), esc("collectors/%s.py" % r["collector"]), esc(r["status"]), num(r["seconds"])]
+              for r in R("collectors")], (3,)),
         ]
 
 

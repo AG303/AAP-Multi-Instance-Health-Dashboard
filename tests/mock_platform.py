@@ -86,7 +86,10 @@ def jobs_24h(env, now):
         el = round(r.lognormvariate(4.3, 0.8), 2)
         out.append({"id": 100000 + day_index(now) * 1000 + i, "name": tpl, "status": st, "elapsed": el,
                     "finished": iso(fin), "started": iso(fin - timedelta(seconds=el)), "created": iso(fin - timedelta(seconds=el + 3)),
-                    "launch_type": r.choice(["scheduled", "scheduled", "manual", "workflow", "webhook", "relaunch"])})
+                    "launch_type": r.choice(["scheduled", "scheduled", "manual", "workflow", "webhook", "relaunch"]),
+                    "execution_node": "exec-%d.example.com" % (1 + i % ENV_PROFILE[env]["instances"]),
+                    "job_explanation": "" if st in ("successful", "canceled") else
+                    ("Task failed: unreachable host" if st == "failed" else "Job terminated: receptor error")})
     out.sort(key=lambda j: j["finished"], reverse=True)
     return out
 
@@ -123,17 +126,22 @@ def controller(env, now):
 def pending(env, now):
     r = rng(env, now, "pend")
     if env == "nonprod" and blip(env, now, 3, "stuck"):
-        return [{"id": 9001, "name": "Patch Linux", "status": "pending", "created": iso(now - timedelta(minutes=47))},
-                {"id": 9002, "name": "Deploy App", "status": "waiting", "created": iso(now - timedelta(minutes=8))}]
+        return [{"id": 9001, "name": "Patch Linux", "type": "job", "status": "pending",
+                 "created": iso(now - timedelta(minutes=47)),
+                 "job_explanation": "No instance group with capacity available"},
+                {"id": 9002, "name": "Deploy App", "type": "workflow_job", "status": "waiting",
+                 "created": iso(now - timedelta(minutes=8))}]
     if r.random() < 0.3:
-        return [{"id": 9003, "name": "Inventory Refresh", "status": "pending", "created": iso(now - timedelta(minutes=2))}]
+        return [{"id": 9003, "name": "Inventory Refresh", "type": "inventory_update", "status": "pending",
+                 "created": iso(now - timedelta(minutes=2))}]
     return []
 
 
 def running(env, now):
     out = [{"id": 9100, "name": "Compliance Scan", "status": "running", "started": iso(now - timedelta(minutes=12))}]
     if env == "nonprod":
-        out.append({"id": 9101, "name": "Provision VM", "status": "running", "started": iso(now - timedelta(hours=6.5))})
+        out.append({"id": 9101, "name": "Provision VM", "status": "running", "started": iso(now - timedelta(hours=6.5)),
+                    "execution_node": "exec-2.example.com"})
     return out
 
 
@@ -200,7 +208,9 @@ def activation_instances(env, now):
     if env == "nonprod":
         r = rng(env, now, "ai")
         for i in range(r.randint(1, 6)):
-            out.append({"id": 500 + i, "status": "failed", "ended_at": iso(now - timedelta(hours=r.randint(1, 20)))})
+            out.append({"id": 500 + i, "status": "failed", "activation_id": 3,
+                        "ended_at": iso(now - timedelta(hours=r.randint(1, 20))),
+                        "status_message": "Rulebook process exited with code 1"})
     out.append({"id": 10, "status": "failed", "ended_at": iso(now - timedelta(days=12))})
     return out
 
@@ -217,11 +227,12 @@ def hub_status(env, now):
     r = rng(env, now, "hub")
     total = 500 * 1024 ** 3
     used_frac = 0.55 + day_index(now) * 0.0006 if env == "prod" else 0.81 + day_index(now) * 0.0002
-    workers = [{"name": "w%d" % i} for i in range(2)]
+    workers = [{"name": "w%d" % i, "last_heartbeat": iso(now - timedelta(seconds=5 + i))} for i in range(2)]
     if env == "nonprod" and blip(env, now, 10, "hubdown"):
         workers = []
     return {"versions": [{"component": "galaxy", "version": "4.11.0"}], "online_workers": workers,
-            "online_content_apps": [{"name": "c1"}, {"name": "c2"}],
+            "online_content_apps": [{"name": "c%d" % i, "last_heartbeat": iso(now - timedelta(seconds=7 + i))}
+                                    for i in (1, 2)],
             "database_connection": {"connected": True}, "redis_connection": {"connected": True},
             "storage": {"total": total, "used": int(total * min(used_frac, 0.97)),
                         "free": int(total * (1 - min(used_frac, 0.97)))}, "_r": r.random()}
@@ -231,16 +242,16 @@ def hub_tasks(env, now, state):
     r = rng(env, now, "hubtasks" + state)
     if state == "failed":
         n = r.randint(2, 7) if env == "nonprod" else (1 if r.random() < 0.15 else 0)
-        return [{"pulp_href": "/t/%d" % i, "state": "failed", "finished_at": iso(now - timedelta(hours=2 + i))}
-                for i in range(n)]
+        return [{"pulp_href": "/t/%d" % i, "name": "galaxy_ng.app.tasks.sync.sync", "state": "failed",
+                 "finished_at": iso(now - timedelta(hours=2 + i)), "worker": "/w/%d" % (i % 2),
+                 "error": {"description": "Remote returned 503 for collection index"}} for i in range(n)]
     if state == "waiting":
         if env == "nonprod" and blip(env, now, 4, "hubwait"):
-            return [{"pulp_href": "/t/w1", "state": "waiting", "pulp_created": iso(now - timedelta(minutes=55))}]
+            return [{"pulp_href": "/t/w1", "name": "pulpcore.app.tasks.orphan.orphan_cleanup", "state": "waiting",
+                     "pulp_created": iso(now - timedelta(minutes=55))}]
         return []
     return []
 
-
-# ---- OpenShift ------------------------------------------------------------- #
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "mock-aap/2.0"
@@ -321,8 +332,8 @@ class Handler(BaseHTTPRequestHandler):
             if env == "nonprod" and blip(env, now, 10, "gweda"):
                 eda = "bad"
             return self._send(200, {"status": "good" if eda == "good" else "degraded", "services": [
-                {"service_name": "controller", "status": "good"}, {"service_name": "eda", "status": eda},
-                {"service_name": "hub", "status": "good"},
+                {"service_name": "controller", "status": "good", "url": "https://controller.internal:8443"}, {"service_name": "eda", "status": eda, "url": "https://eda.internal:8443"},
+                {"service_name": "hub", "status": "good", "url": "https://hub.internal:8443"},
                 {"service_name": "redis", "status": "good", "response": {"mode": "cluster" if env == "prod" else "standalone"}}]})
         if path == G + "/me/":
             return self._send(200, {"count": 1, "results": [{"username": "aap-health-auditor" if not p["superuser"] else "admin",
@@ -440,8 +451,6 @@ class Handler(BaseHTTPRequestHandler):
         if path == H + "/v3/plugin/execution-environments/repositories/":
             return self._send(200, self.pulp([{}] * 9, q, base))
         return self._send(404, {"detail": "not found: " + path})
-
-    # ---- OpenShift ---------------------------------------------------------- #
 
 class QuietServer(ThreadingHTTPServer):
     daemon_threads = True

@@ -5,6 +5,10 @@ PROD Warren and PROD Milford), each with its own URL and its own read-only token
 static site on one web server. It runs from cron or a systemd timer, or by hand at any time. It is AAP
 only: no OpenShift or Kubernetes access is needed or used.
 
+The repository is completely self-contained. Every metric is gathered by the collectors in
+`collectors/`, which run automatically each time `aap_health_dashboard.py` runs. Nothing else has to
+be cloned or installed: no other repository, project or third-party Python package.
+
 ## Overview tab
 
 ![Overview tab of the AAP 2.6 Multi-Instance Health Dashboard](docs/img/overview.png)
@@ -26,6 +30,13 @@ issues across all instances. Each instance tab has the full check list and trend
 - **33 checks** across platform gateway, automation controller, Event-Driven Ansible and automation hub,
   with Red Hat guidance links (docs/CHECKS.md). New in this version: AAP API reachable, gateway
   TLS certificate expiry, and token file permissions.
+- **Self-contained collectors.** `collectors/gateway.py`, `controller.py`, `eda.py` and `hub.py`
+  gather every metric and diagnostic table for every instance on each run. They can also be run on
+  their own (`python3 -m collectors`, raw JSON). See [Standalone](#standalone).
+- **Diagnostics on every instance tab.** Platform services, instances and instance groups, pending and
+  long-running jobs, failed jobs with execution node and explanation, failures by node, controller
+  metrics, EDA activations and failed rulebook processes, hub workers and tasks, and which
+  collectors ran.
 - **Read-only.** GET requests only; one Platform Auditor token with scope Read per instance
   (docs/RBAC.md). Tokens are never logged or published.
 - **Partial refreshes.** `--env prod-warren` refreshes one instance and keeps the others' last results;
@@ -63,7 +74,13 @@ python3 aap_health_dashboard.py -c environments.json -o ./site --serve 8080
 
 | Path | Purpose |
 |---|---|
-| `aap_health_dashboard.py` | the collector and site generator |
+| `aap_health_dashboard.py` | entry point: config, scheduling, scoring and site generator; runs the collectors |
+| `collectors/common.py` | GET-only HTTP client, token lookup, Prometheus parser, shared helpers |
+| `collectors/gateway.py` | platform gateway: reachability, status, latency, token, least privilege, TLS, users |
+| `collectors/controller.py` | automation controller: cluster, capacity, metrics, database load, jobs, content, license |
+| `collectors/eda.py` | Event-Driven Ansible: status, activations, rulebook processes, projects |
+| `collectors/hub.py` | automation hub: Pulp status, storage, workers, tasks, content |
+| `collectors/__main__.py` | `python3 -m collectors`: run collectors on their own and print JSON |
 | `environments.example.json` | four-instance config template |
 | `bin/aap-health-run` | wrapper used by cron/systemd: runs as `aaphealth`, loads the env file, writes the daily log |
 | `deploy/install.sh` | idempotent installer (`--scheduler cron|systemd|none`, `--web nginx|apache`, `--user`) |
@@ -71,13 +88,43 @@ python3 aap_health_dashboard.py -c environments.json -o ./site --serve 8080
 | `deploy/web/` | nginx and Apache snippets: TLS, source IP allow list, security headers, no caching |
 | `deploy/aap-health.env.example` | token and proxy variables |
 | `docs/` | CHECKS, KPIS, RBAC, RUNBOOK |
-| `tests/` | mock AAP (four instances) and an end-to-end test |
+| `tests/` | mock AAP (four instances), end-to-end test, standalone test |
 
-Installed paths: code in `/opt/aap-health`, config and tokens in `/etc/aap-health` (0750, env file 0600),
+Installed paths: code in `/opt/aap-health` (`aap_health_dashboard.py`, `collectors/`, `bin/`), config and tokens in `/etc/aap-health` (0750, env file 0600),
 site in `/var/www/aap-health`, logs in `/var/log/aap-health`.
 
 Site layout: `index.html` (Overview), `env/<name>.html` (one tab per instance), `history.json`,
 `data/latest.json`, `data/checks_latest.csv`, `data/snapshots/<date>.json`.
+
+## Standalone
+
+`aap_health_dashboard.py` imports the `collectors` package from the folder it sits in, so it works
+from any working directory, from cron or systemd and under `python3 -I`. Each run executes, per
+instance:
+
+1. `collectors/gateway.py` - always first; if the gateway cannot be reached, the other collectors
+   are skipped and the instance is reported Red (other instances are unaffected).
+2. `collectors/controller.py`
+3. `collectors/eda.py` (skipped when `"eda_enabled": false`)
+4. `collectors/hub.py` (skipped when `"hub_enabled": false`)
+
+The "Collectors run" table on each instance tab, `--check-config` and `data/latest.json` show what
+ran. To read raw data for one instance without writing a site (same config and token lookup):
+
+```bash
+cd /opt/aap-health      # or the repository folder
+python3 -B -m collectors -c /etc/aap-health/environments.json -e qa
+python3 -B -m collectors -c /etc/aap-health/environments.json -e prod-warren --only controller
+```
+
+If `collectors/` is missing next to the script, it exits 2 with a clear message.
+`deploy/install.sh` installs the package and runs a start-up self-check.
+`tests/test_standalone.py` proves this:
+
+- every import is from the standard library or this repository;
+- no file references scripts or paths from other repositories or projects;
+- only `aap_health_dashboard.py` and `collectors/` are copied to an empty directory and run with
+  `python3 -I` and a minimal environment against all four mock instances.
 
 ## Configuration
 
@@ -119,6 +166,7 @@ Exit codes: 0 all collected, 1 partial, 2 bad config or nothing collected, 3 `--
 ```bash
 bash tests/make_certs.sh                                   # self-signed certs for the mock (one time)
 python3 tests/seed_history.py --days 60 --out /tmp/aap-health-site
+python3 tests/test_standalone.py                           # self-contained install proof
 python3 -m http.server -d /tmp/aap-health-site 8080        # browse the generated site
 ```
 
@@ -127,13 +175,25 @@ superuser token and has no hub, QA is degraded with a near-expiry certificate, b
 instances are healthy), each accepting only its own token. It builds 60 days of history and then
 checks every token source, a single-instance refresh, a Milford outage (Red), the lock (exit 4),
 `--check-config` with a missing token, that non-GET requests are never sent, and that the site has
-five tabs and no OpenShift content.
+five tabs and no OpenShift content. CI (`.github/workflows/ci.yml`) runs pyflakes, both tests and
+`bash -n` on Python 3.10 and 3.12.
+
+## Changes in 3.1.0
+
+- Collection moved from the single script into the `collectors/` package in this repository
+  (gateway, controller, EDA, hub). Statuses, scores and checks are unchanged.
+- New diagnostics tables on every instance tab (see Features). Each check hint points to the
+  matching table on the instance tab instead of outside scripts.
+- `python3 -m collectors` runs collectors on their own; `--check-config` lists the collectors.
+- `tests/test_standalone.py` and a CI step prove the repository needs nothing else.
+- `deploy/install.sh` installs `collectors/` and self-checks; `bin/aap-health-run` never writes
+  bytecode into the root-owned app folder.
 
 ## Changes from the AAP 2.6 Health Dashboard (v2)
 
 | v2 | This version |
 |---|---|
-| AAP and OpenShift, two scripts plus a shared core | AAP only, one self-contained script |
+| AAP and OpenShift, two scripts plus a shared core | AAP only, one self-contained repository (script plus its own collectors) |
 | Production only, GitHub Actions and Pages | any number of instances (four configured), one web server, cron or systemd |
 | one token variable for all environments | one token per instance, from a file or variable |
 | all environments on one page | Overview tab plus one tab per instance with status dots |

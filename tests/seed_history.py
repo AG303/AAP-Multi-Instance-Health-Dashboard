@@ -157,6 +157,14 @@ def main():
         assert envs["prod-warren"]["info"]["token_source"].startswith("file ")
         assert envs["qa"]["info"]["token_source"] == "variable AAP_QA_CUSTOM_TOKEN"
         assert envs["prod-milford"]["info"]["token_source"] == "variable AAP_PROD_MILFORD_TOKEN"
+        for n in NAMES:  # every metric comes from this repository's collectors/ package
+            ran = {c["collector"]: c["status"].split(" ")[0] for c in envs[n]["details"]["collectors"]}
+            assert ran == {"gateway": "ran", "controller": "ran", "eda": "ran",
+                           "hub": "disabled" if n == "test" else "ran"}, (n, ran)
+            for k in ("platform_services", "instances", "controller_metrics", "eda_activations"):
+                assert envs[n]["details"].get(k), (n, k)
+        for k in ("failed_jobs", "failures_by_node", "long_running_jobs", "hub_workers"):
+            assert envs["qa"]["details"].get(k), ("qa", k)
         if envs["prod-warren"]["metrics"] != envs["prod-milford"]["metrics"]:
             pass
         else:
@@ -232,6 +240,8 @@ def main():
         with contextlib.redirect_stdout(buf):
             assert run(["-c", str(cfg_path), "--check-config"]) == 0
         assert "token-" not in buf.getvalue() and "config OK" in buf.getvalue()
+        for c in ("gateway", "controller", "eda", "hub"):
+            assert "collectors/%s.py" % c in buf.getvalue(), ("--check-config lists collectors", c)
         saved = os.environ.pop("AAP_TEST_TOKEN")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):

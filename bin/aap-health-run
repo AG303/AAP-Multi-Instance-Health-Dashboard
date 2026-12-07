@@ -32,6 +32,7 @@ if [ -r "$ENV_FILE" ]; then
   set +a
 fi
 
+export PYTHONDONTWRITEBYTECODE=1   # app dir is root-owned; never write __pycache__ there
 CONFIG="${AAP_HEALTH_CONFIG:-$CONF_DIR/environments.json}"
 OUT="${AAP_HEALTH_OUT:-/var/www/aap-health}"
 LOG_DIR="${AAP_HEALTH_LOG_DIR:-/var/log/aap-health}"

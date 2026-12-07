@@ -50,6 +50,19 @@ echo "== code -> $APP_DIR"
 install -d -m 0755 -o root -g root "$APP_DIR" "$APP_DIR/bin"
 install -m 0755 -o root -g root "$SRC/aap_health_dashboard.py" "$APP_DIR/aap_health_dashboard.py"
 install -m 0755 -o root -g root "$SRC/bin/aap-health-run" "$APP_DIR/bin/aap-health-run"
+# Metric collectors (part of this repository; imported by aap_health_dashboard.py on every run)
+install -d -m 0755 -o root -g root "$APP_DIR/collectors"
+find "$APP_DIR/collectors" -mindepth 1 -maxdepth 1 \( -name '*.py' -o -name '*.pyc' -o -name '__pycache__' \) \
+  -exec rm -rf {} +
+for f in "$SRC"/collectors/*.py; do
+  install -m 0644 -o root -g root "$f" "$APP_DIR/collectors/$(basename "$f")"
+done
+# Self-check: the installed copy must import using only its own files and the standard library.
+if ! v="$(python3 -I -B "$APP_DIR/aap_health_dashboard.py" --version)"; then
+  echo "ERROR: $APP_DIR/aap_health_dashboard.py failed to start (collectors/ incomplete?)" >&2
+  exit 1
+fi
+echo "   aap_health_dashboard.py $v with collectors: $(cd "$APP_DIR/collectors" && ls ./*.py | tr '\n' ' ')"
 
 echo "== config -> $CONF_DIR"
 install -d -m 0750 -o root -g "$RUN_USER" "$CONF_DIR"
